@@ -36,6 +36,9 @@
     border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; min-height: 46px;
     -webkit-appearance: none; appearance: none;
   }
+  /* Стрелка списка подсказок (Chrome): подсказки остаются, стрелка скрыта */
+  #fSite::-webkit-calendar-picker-indicator, #fTask::-webkit-calendar-picker-indicator,
+  #fSite::-webkit-list-button, #fTask::-webkit-list-button { display: none !important; opacity: 0; }
   input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0; }
   .row { display: flex; gap: 10px; }
   .row > div { flex: 1; min-width: 0; }
@@ -113,6 +116,7 @@
   <div class="actions" id="addActions">
     <button id="saveBtn">Сохранить</button>
   </div>
+  <button class="secondary wide hidden" id="repeatBtn"></button>
   <div class="actions hidden" id="editActions">
     <button class="danger" id="deleteBtn">Удалить</button>
     <button class="secondary" id="cancelBtn">Отмена</button>
@@ -233,16 +237,17 @@
     editingId = null;
     $("formTitle").textContent = "Новая запись";
     $("fDate").value = isoToday();
-    // Удобство: по умолчанию время, объект и работа как в последней записи
+    // По умолчанию 07:00–17:30; обед, объект и работа как в последней записи
     var last = state.entries.slice().sort(function (a, b) { return (b.created || 0) - (a.created || 0); })[0];
-    $("fStart").value = last ? last.start : "08:00";
-    $("fEnd").value = last ? last.end : "16:30";
+    $("fStart").value = "07:00";
+    $("fEnd").value = "17:30";
     setLunch(last ? last.lunch : 30);
     $("fSite").value = last ? last.site : "";
     $("fTask").value = last ? last.task : "";
     $("formErr").textContent = "";
     $("addActions").classList.remove("hidden");
     $("editActions").classList.add("hidden");
+    renderRepeat();
   }
 
   function readForm() {
@@ -281,6 +286,7 @@
     $("formErr").textContent = "";
     $("addActions").classList.add("hidden");
     $("editActions").classList.remove("hidden");
+    $("repeatBtn").classList.add("hidden");
     window.scrollTo({ top: $("formTitle").getBoundingClientRect().top + window.scrollY - 20, behavior: "smooth" });
   }
   $("updateBtn").onclick = function () {
@@ -298,6 +304,47 @@
     save(); toast("Удалено"); resetForm(); renderAll();
   };
   $("cancelBtn").onclick = function () { resetForm(); };
+
+  // ---- Повторить последний день ----
+  // Копирует все записи последнего дня до выбранной даты (в понедельник — пятницу) на выбранную дату.
+  function previousDay() {
+    var target = $("fDate").value;
+    var prev = null;
+    state.entries.forEach(function (e) { if (e.date < target && (!prev || e.date > prev)) prev = e.date; });
+    return prev;
+  }
+  function renderRepeat() {
+    var btn = $("repeatBtn");
+    var prev = editingId ? null : previousDay();
+    var target = $("fDate").value;
+    if (!prev || !/^\d{4}-\d{2}-\d{2}$/.test(target)) { btn.classList.add("hidden"); return; }
+    var n = state.entries.filter(function (e) { return e.date === prev; }).length;
+    function short(iso) { var p = iso.split("-"); return p[2] + "." + p[1]; }
+    btn.textContent = "↻ Повторить последний день (" + weekday(prev) + " " + short(prev) +
+      (n > 1 ? ", " + n + " зап." : "") + ")";
+    btn.classList.remove("hidden");
+  }
+  $("fDate").addEventListener("change", renderRepeat);
+  $("repeatBtn").onclick = function () {
+    var prev = previousDay(), target = $("fDate").value;
+    if (!prev) return;
+    var already = state.entries.filter(function (e) { return e.date === target; }).length;
+    if (already && !confirm("На " + toFi(target) + " уже есть записи (" + already + "). Добавить ещё?")) return;
+    var src = state.entries.filter(function (e) { return e.date === prev; })
+      .sort(function (a, b) { return a.start < b.start ? -1 : 1; });
+    var now = Date.now();
+    src.forEach(function (e, i) {
+      state.entries.push({
+        id: uid(), created: now + i, sentAt: null, date: target,
+        start: e.start, end: e.end, lunch: e.lunch, site: e.site, task: e.task
+      });
+    });
+    save();
+    if (target < $("pFrom").value) $("pFrom").value = target;
+    if (target > $("pTo").value) $("pTo").value = target;
+    toast("Скопировано записей: " + src.length);
+    resetForm(); renderAll();
+  };
 
   // ---- Подсказки для объекта и работы ----
   function renderSuggestions() {
@@ -359,7 +406,7 @@
       : "За этот период записей нет";
   }
 
-  function renderAll() { renderList(); renderSummary(); renderSuggestions(); }
+  function renderAll() { renderList(); renderSummary(); renderSuggestions(); renderRepeat(); }
   $("pFrom").onchange = renderAll;
   $("pTo").onchange = renderAll;
 
@@ -401,22 +448,37 @@
     var f = buildFile();
     if (!f.list.length) { toast("За этот период записей нет"); return; }
 
+    // Запасной вариант: скачать файл и отправить его вручную (например, из «Загрузок» в WhatsApp).
+    // Нужен на Android в Chrome: он не разрешает делиться файлами .json через «Поделиться».
+    function download(reason) {
+      try {
+        var blob = new Blob([f.text], { type: "application/json" });
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob); a.download = f.name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+        markSent(f.list);
+        toast("Файл сохранён в загрузки. Отправьте его начальнику" + (reason ? " (" + reason + ")" : ""));
+      } catch (e) {
+        toast("Не удалось сохранить файл (" + (e && e.name ? e.name : "ошибка") + ")");
+      }
+    }
+
     var file = null;
     try { file = new File([f.text], f.name, { type: "application/json" }); } catch (e) {}
 
-    if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+    var canShareFile = false;
+    try { canShareFile = !!(file && navigator.canShare && navigator.canShare({ files: [file] })); } catch (e) {}
+
+    if (canShareFile) {
       navigator.share({ files: [file], title: "Часы " + state.name })
         .then(function () { markSent(f.list); toast("Отправлено"); })
-        .catch(function (err) { if (err && err.name !== "AbortError") toast("Не удалось отправить"); });
+        .catch(function (err) {
+          if (err && err.name === "AbortError") return;   // пользователь сам закрыл меню
+          download(err && err.name ? err.name : "");
+        });
     } else {
-      // Запасной вариант: скачать файл и отправить вручную
-      var blob = new Blob([f.text], { type: "application/json" });
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob); a.download = f.name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
-      markSent(f.list);
-      toast("Файл сохранён. Отправьте его начальнику");
+      download("");
     }
   };
 
